@@ -1,5 +1,34 @@
 # Release Notes
 
+## v1.1.5
+
+本次发布新增 Windows ARM64（`aarch64-pc-windows-msvc`）平台产物。
+
+### 新增
+
+- **Windows ARM64 构建**（`aarch64-pc-windows-msvc`）
+  - CI 使用 GitHub 公开仓库免费提供的原生 Windows ARM64 runner
+    （`windows-11-arm`），与 Windows x64 共用同一套 MSVC 链路：
+    `ilammy/msvc-dev-cmd` 以 `arch: arm64`（`vcvarsall arm64`）注入原生
+    ARM64 工具链，`build.rs` 的 `/DEF:biturbo.def` 导出控制与
+    `dumpbin /exports` 校验对两条腿完全一致。
+  - 原生编译、原生跑 `cargo test`（含 tests/ 下的 FFI 集成测试），不做交叉编译。
+  - Release 裸资产名为 `biturbo-arm64.dll`（与 x64 的 `biturbo.dll` 区分，避免
+    两个矩阵 job 上传同名资产冲突），使用时重命名为 `biturbo.dll` 即可
+    （运行时按库名 `biturbo.dll` 加载）；归档为
+    `biturbo-windows-arm64-1.1.5.zip`。
+
+### 平台覆盖
+
+| 平台 | target | runner | 产物 | glibc 基线 |
+|------|--------|--------|------|-----------|
+| Windows x64 | `x86_64-pc-windows-msvc` | `windows-latest` | `biturbo.dll` | — |
+| Windows ARM64 | `aarch64-pc-windows-msvc` | `windows-11-arm` | `biturbo-arm64.dll` | — |
+| Linux x64 | `x86_64-unknown-linux-gnu` | `ubuntu-22.04` | `libbiturbo.so` | 2.35 |
+| Linux ARM64 | `aarch64-unknown-linux-gnu` | `ubuntu-22.04-arm` | `libbiturbo-arm64.so` | 2.35 |
+| macOS ARM64 | `aarch64-apple-darwin` | `macos-14` | `libbiturbo.dylib` | — |
+| macOS x64 | `x86_64-apple-darwin` | `macos-14`（跨 arch） | `libbiturbo-x64.dylib` | — |
+
 ## v1.1.4
 
 本次发布新增 macOS x64（Intel Mac）平台产物。

@@ -32,6 +32,19 @@ jobs:
             archive_prefix: biturbo-windows-x64
             needs_msvc: true
             release_asset: biturbo.dll
+          # Windows ARM64 — 原生 Windows 11 ARM runner（GitHub 托管，公开仓库免费）。
+          # 与 x64 同一套 MSVC 链路（/DEF: 导出 + dumpbin 校验），只是工具链换成
+          # ARM64 host/target。Release 裸资产名用 biturbo-arm64.dll 与 x64 的
+          # biturbo.dll 区分（同一 Release 内不能有同名资产）；下载方重命名为
+          # biturbo.dll 使用（运行时 DllImport 的库名不变）。
+          - os: windows-11-arm
+            os_name: windows
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+            artifact_name: biturbo.dll
+            archive_prefix: biturbo-windows-arm64
+            needs_msvc: true
+            release_asset: biturbo-arm64.dll
           # Linux x64 — libbiturbo.so
           # 锁定 ubuntu-22.04（glibc 2.35）而非 ubuntu-latest（24.04, glibc 2.39）：
           # cdylib 会记录构建机的 glibc 符号版本下限，在 24.04 上构建会引入
@@ -111,6 +124,9 @@ jobs:
       - name: Set up MSVC dev environment (for dumpbin)
         if: matrix.needs_msvc
         uses: ilammy/msvc-dev-cmd@v1
+        with:
+          # x64 leg: x64 工具链；windows-11-arm leg: 原生 ARM64 工具链（vcvarsall arm64）。
+          arch: ${{ matrix.arch }}
 
       - name: Install Linux build deps (cmake + llvm)
         if: matrix.os_name == 'linux'

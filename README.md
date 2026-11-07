@@ -35,11 +35,12 @@ Tag 详情、Stash 管理、差异解析、语法高亮、Markdown 渲染、矩�
 
 ## 平台支持
 
-支持 **Windows / Linux (x64/ARM64) + macOS (ARM64/x64) 五平台**：
+支持 **Windows (x64/ARM64) / Linux (x64/ARM64) + macOS (ARM64/x64) 六平台**：
 
 | 平台 | target | 产物 | FFI 内存分配器 | 符号导出机制 |
 |------|--------|------|----------------|--------------|
 | Windows x64 | `x86_64-pc-windows-msvc` | `biturbo.dll` | kernel32 `HeapAlloc` / `HeapFree` | MSVC `/DEF:` + 序号 |
+| Windows ARM64 | `aarch64-pc-windows-msvc` | `biturbo.dll`（release 资产 `biturbo-arm64.dll`） | kernel32 `HeapAlloc` / `HeapFree` | MSVC `/DEF:` + 序号 |
 | Linux x64   | `x86_64-unknown-linux-gnu` | `libbiturbo.so` | libc `malloc` / `free` | ld `--version-script` |
 | Linux ARM64 | `aarch64-unknown-linux-gnu` | `libbiturbo.so`（release 资产 `libbiturbo-arm64.so`） | libc `malloc` / `free` | ld `--version-script` |
 | macOS ARM64 | `aarch64-apple-darwin` | `libbiturbo.dylib` | libc `malloc` / `free` | `-exported_symbols_list` |
@@ -51,6 +52,9 @@ Tag 详情、Stash 管理、差异解析、语法高亮、Markdown 渲染、矩�
 > Linux 同时构建 x64 与 ARM64：ARM64 在 GitHub 原生 ARM64 runner（`ubuntu-22.04-arm`，
 > 公开仓库免费）上原生构建，不做交叉编译。两条 Linux 腿均显式使用工具链自带的
 > rust-lld（见下方"符号导出"与构建说明），规避 GNU ld 的双版本脚本冲突。
+> Windows ARM64 同样在 GitHub 原生 ARM64 runner（`windows-11-arm`，公开仓库免费）
+> 上原生构建，MSVC ARM64 工具链（`vcvarsall arm64`）与 x64 共用同一套 `/DEF:`
+> 导出链路。
 
 - [src/ffi/winheap.rs](./src/ffi/winheap.rs) 在 Windows 上使用 `kernel32` 的进程堆，
   在 Linux/macOS 上使用 libc `malloc`/`free`；调用方对内部使用的堆无感知，只需保证
@@ -71,9 +75,10 @@ Tag 详情、Stash 管理、差异解析、语法高亮、Markdown 渲染、矩�
 ## 下载
 
 预编译产物可从 [Releases](https://github.com/hebin123456/Biturbo/releases) 页获取。
-每个 Release 附带五平台产物：
+每个 Release 附带六平台产物：
 
 - `biturbo-windows-x64-<version>.zip`   — 含 `biturbo.dll`、`biturbo.def`、`biturbo.dll.lib`
+- `biturbo-windows-arm64-<version>.zip` — 含 `biturbo-arm64.dll`、`biturbo.def`、`biturbo.dll.lib`
 - `biturbo-linux-x64-<version>.zip`     — 含 `libbiturbo.so`、`biturbo.def`
 - `biturbo-linux-arm64-<version>.zip`   — 含 `libbiturbo-arm64.so`、`biturbo.def`
 - `biturbo-macos-arm64-<version>.zip`   — 含 `libbiturbo.dylib`、`biturbo.def`
@@ -83,7 +88,8 @@ Tag 详情、Stash 管理、差异解析、语法高亮、Markdown 渲染、矩�
 > Linux ARM64 的 Release 裸资产名为 `libbiturbo-arm64.so`（与 x64 的 `libbiturbo.so`
 > 区分以避免同名冲突），使用时重命名为 `libbiturbo.so` 即可（运行时按库名
 > `libbiturbo.so` 加载）。macOS x64 同理：裸资产名 `libbiturbo-x64.dylib`，
-> 使用时重命名为 `libbiturbo.dylib`。
+> 使用时重命名为 `libbiturbo.dylib`。Windows ARM64 同理：裸资产名
+> `biturbo-arm64.dll`，使用时重命名为 `biturbo.dll`。
 
 ## 构建
 
@@ -98,6 +104,7 @@ Tag 详情、Stash 管理、差异解析、语法高亮、Markdown 渲染、矩�
 | 平台 | target | 额外依赖 |
 |------|--------|----------|
 | Windows x64 | `x86_64-pc-windows-msvc` | Visual Studio Build Tools（MSVC + Windows SDK），提供 `link.exe` 和 `dumpbin` |
+| Windows ARM64 | `aarch64-pc-windows-msvc` | Windows 11 ARM64 机器 + Visual Studio 2022（MSVC ARM64 工具链、Windows SDK），提供 `link.exe` 和 `dumpbin` |
 | Linux x64   | `x86_64-unknown-linux-gnu` | `pkg-config`、`ninja-build`（可选，加速 vendored 构建） |
 | Linux ARM64 | `aarch64-unknown-linux-gnu` | 原生 ARM64 机器（或自行配置交叉工具链）；`pkg-config`、`ninja-build`（可选）；链接器需走 rust-lld（见下方说明） |
 | macOS ARM64 | `aarch64-apple-darwin` | Xcode Command Line Tools；`brew install cmake ninja` |
@@ -107,6 +114,9 @@ Tag 详情、Stash 管理、差异解析、语法高亮、Markdown 渲染、矩�
 ```bash
 # Windows x64
 cargo build --release --target x86_64-pc-windows-msvc
+
+# Windows ARM64（在原生 ARM64 机器上构建）
+cargo build --release --target aarch64-pc-windows-msvc
 
 # Linux x64
 cargo build --release --target x86_64-unknown-linux-gnu
@@ -143,6 +153,7 @@ cargo build --release --target aarch64-apple-darwin
 
 ```bash
 cargo test --release --target x86_64-pc-windows-msvc
+cargo test --release --target aarch64-pc-windows-msvc
 cargo test --release --target x86_64-unknown-linux-gnu
 cargo test --release --target aarch64-unknown-linux-gnu
 cargo test --release --target aarch64-apple-darwin
@@ -175,18 +186,18 @@ C 侧的 `free` / `delete` 会导致堆损坏——Windows 上 Biturbo 用进程
 
 | 流水线 | 触发条件 | 作用 |
 |--------|----------|------|
-| **Build** | 推送 `v*` tag 或手动触发 | 单条 matrix workflow 同时在 windows / ubuntu(x64+ARM64) / macos(ARM64+x64 跨 arch) runner 上构建、跑测试、校验导出符号、上传 artifact、打 tag 时打包并发布五平台 GitHub Release |
+| **Build** | 推送 `v*` tag 或手动触发 | 单条 matrix workflow 同时在 windows(x64+ARM64) / ubuntu(x64+ARM64) / macos(ARM64+x64 跨 arch) runner 上构建、跑测试、校验导出符号、上传 artifact、打 tag 时打包并发布六平台 GitHub Release |
 | **Bump & Tag** | 手动触发 | 自动 bump 版本（patch/minor/major/prerelease）、改 `Cargo.toml`、打 tag（间接触发 Build） |
 | **Docs** | 推送 `master` 或手动触发 | 在 Linux runner 上跑 `cargo doc` 并部署到 GitHub Pages |
 
 > 推送到 `master` 分支只触发 Docs 流水线（部署 API 文档），**不会**触发构建。发版统一
-> 通过打 `v*` tag 进行；一次 tag 同时触发四个平台的并行构建，各平台独立产物。
+> 通过打 `v*` tag 进行；一次 tag 同时触发六个平台的并行构建，各平台独立产物。
 
 ### 发新版本
 
 GitHub 仓库 → Actions → "Bump & Tag" → Run workflow → 选择版本类型
 （patch / minor / major / prerelease）。流水线会自动完成版本号修改、提交、打 tag，
-并触发 Build 流水线在三平台并行发布新版本。
+并触发 Build 流水线在六平台并行发布新版本。
 
 ## 项目结构
 
