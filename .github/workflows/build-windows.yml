@@ -80,7 +80,9 @@ jobs:
             needs_msvc: false
             release_asset: libbiturbo-arm64.so
           # macOS ARM64 — libbiturbo.dylib（native Apple Silicon runner）
-          - os: macos-14
+          # 注意：macos-14 镜像已于 2026-11-02 退役，标签会被直接取消（sec 级、
+          # 无 runner 分配），必须用 macos-latest（当前 macOS 15/26 arm64）。
+          - os: macos-latest
             os_name: macos
             arch: arm64
             target: aarch64-apple-darwin
@@ -88,7 +90,7 @@ jobs:
             archive_prefix: biturbo-macos-arm64
             needs_msvc: false
             release_asset: libbiturbo.dylib
-          # macOS x64（Intel Mac）— libbiturbo-x64.dylib（macos-14 arm64 runner 跨 arch 构建）
+          # macOS x64（Intel Mac）— libbiturbo-x64.dylib（macos-latest arm64 runner 跨 arch 构建）
           # Apple 工具链原生支持跨 arch（clang -arch x86_64 / ld64 双 arch 通吃），
           # 无需 Intel runner。两条原生腿：Rust 侧 rustc 按 target 出 x86_64 代码；
           # cc 腿（静态 zlib）由 cc crate 按 TARGET 自动加 -arch x86_64；cmake 腿
@@ -100,7 +102,7 @@ jobs:
           # Release 裸资产名用 libbiturbo-x64.dylib 与 arm64 的 libbiturbo.dylib
           # 区分（两个矩阵 job 同时上传同名资产会冲突）；下载方重命名为
           # libbiturbo.dylib 使用（运行时 DllImport 的库名不变）。
-          - os: macos-14
+          - os: macos-latest
             os_name: macos
             arch: x64
             target: x86_64-apple-darwin

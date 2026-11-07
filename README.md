@@ -46,7 +46,7 @@ Tag 详情、Stash 管理、差异解析、语法高亮、Markdown 渲染、矩�
 | macOS ARM64 | `aarch64-apple-darwin` | `libbiturbo.dylib` | libc `malloc` / `free` | `-exported_symbols_list` |
 | macOS x64   | `x86_64-apple-darwin` | `libbiturbo.dylib`（release 资产 `libbiturbo-x64.dylib`） | libc `malloc` / `free` | `-exported_symbols_list` |
 
-> macOS x64 在 GitHub Apple Silicon runner（`macos-14`）上跨 arch 构建（Apple
+> macOS x64 在 GitHub Apple Silicon runner（`macos-latest`）上跨 arch 构建（Apple
 > 工具链原生支持 `-arch x86_64`，无需 Intel runner），vendored libgit2 的 cmake
 > 腿需显式指定 `CMAKE_OSX_ARCHITECTURES=x86_64`。
 > Linux 同时构建 x64 与 ARM64：ARM64 在 GitHub 原生 ARM64 runner（`ubuntu-22.04-arm`，

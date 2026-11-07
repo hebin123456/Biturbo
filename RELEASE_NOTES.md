@@ -1,5 +1,36 @@
 # Release Notes
 
+## v1.1.6
+
+补发完整六平台资产：v1.1.5 的 macOS 两腿使用的 `macos-14` 镜像已被 GitHub
+退役（2026-11-02），打 tag 后两个 macOS job 在数秒内被直接取消（无 runner
+分配、无步骤），Release 因此缺 `libbiturbo.dylib` / `libbiturbo-x64.dylib`。
+本版把两条 macOS 腿切到 `macos-latest`（Apple Silicon），其余与 v1.1.5 相同。
+
+### 修复
+
+- **macOS runner 迁移**：`macos-14` → `macos-latest`。macOS 14 镜像已于
+  2026-11-02 正式退役，继续使用该标签的 job 会被立即取消。
+
+### 新增（同 v1.1.5）
+
+- **Windows ARM64 构建**（`aarch64-pc-windows-msvc`）
+  - GitHub 原生 Windows ARM64 runner（`windows-11-arm`），与 x64 共用同一套
+    MSVC 链路（`/DEF:` 导出 + `dumpbin` 校验），原生跑 `cargo test`。
+  - Release 裸资产名 `biturbo-arm64.dll`（与 x64 的 `biturbo.dll` 区分），
+    使用时重命名为 `biturbo.dll`；归档 `biturbo-windows-arm64-1.1.6.zip`。
+
+### 平台覆盖
+
+| 平台 | target | runner | 产物 | glibc 基线 |
+|------|--------|--------|------|-----------|
+| Windows x64 | `x86_64-pc-windows-msvc` | `windows-latest` | `biturbo.dll` | — |
+| Windows ARM64 | `aarch64-pc-windows-msvc` | `windows-11-arm` | `biturbo-arm64.dll` | — |
+| Linux x64 | `x86_64-unknown-linux-gnu` | `ubuntu-22.04` | `libbiturbo.so` | 2.35 |
+| Linux ARM64 | `aarch64-unknown-linux-gnu` | `ubuntu-22.04-arm` | `libbiturbo-arm64.so` | 2.35 |
+| macOS ARM64 | `aarch64-apple-darwin` | `macos-latest` | `libbiturbo.dylib` | — |
+| macOS x64 | `x86_64-apple-darwin` | `macos-latest`（跨 arch） | `libbiturbo-x64.dylib` | — |
+
 ## v1.1.5
 
 本次发布新增 Windows ARM64（`aarch64-pc-windows-msvc`）平台产物。
