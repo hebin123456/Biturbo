@@ -60,8 +60,8 @@ pub struct BtRevisionHeaders {
 /// - `out_result`：输出 [`BtRevisionHeaders`]，调用前可未初始化。
 ///
 /// # 返回值
-/// - `0`：成功（含空结果情况）。
-/// - `1`：参数非法或仓库/内存错误。
+/// - `0`：成功，每个输入 OID 对应一行。
+/// - `1`：参数非法、提交缺失或仓库/内存错误，输出清空。
 ///
 /// # 内存所有权
 /// 输出的 `revisions` 与 `identities` 数组及其中字符串均通过进程堆分配，
@@ -74,7 +74,7 @@ pub unsafe extern "C" fn bt_get_revision_headers(
     oids_len: i64,
     out_result: *mut BtRevisionHeaders,
 ) -> c_int {
-    if git_dir_path.is_null() || oids_ptr.is_null() || oids_len <= 0 || out_result.is_null() {
+    if out_result.is_null() {
         set_last_error_str("invalid input");
         return 1;
     }
@@ -88,6 +88,12 @@ pub unsafe extern "C" fn bt_get_revision_headers(
         (*out_result).identities_cap = 0;
     }
 
+    if git_dir_path.is_null() || oids_ptr.is_null() || oids_len <= 0
+        || oids_len as u64 > (isize::MAX as usize / size_of::<BtRevisionHeader>()) as u64
+    {
+        set_last_error_str("invalid input");
+        return 1;
+    }
     let git_dir_bytes = unsafe { CStr::from_ptr(git_dir_path) }.to_bytes();
     let git_dir_str = match std::str::from_utf8(git_dir_bytes) {
         Ok(s) => s,
@@ -108,19 +114,31 @@ pub unsafe extern "C" fn bt_get_revision_headers(
 
     let oids = unsafe { std::slice::from_raw_parts(oids_ptr, oids_len as usize) };
 
-    let mut revisions = Vec::new();
-    let mut identity_map = HashMap::new();
+    // The caller associates each returned row with the OID at the same index.
+    // Publish only initialized lengths so the normal release path can unwind
+    // a failed lookup/allocation without leaking previously copied strings.
+    let rows = unsafe { heap_alloc(oids.len() * size_of::<BtRevisionHeader>()) } as *mut BtRevisionHeader;
+    if rows.is_null() {
+        set_last_error_str("insufficient memory");
+        return 1;
+    }
+    unsafe {
+        (*out_result).revisions = rows;
+        (*out_result).revisions_cap = oids_len;
+    }
+    let fail = move |message: &str| {
+        unsafe { bt_release_revision_headers(out_result) };
+        set_last_error_str(message);
+        1
+    };
+    let mut identity_map = HashMap::<String, i64>::new();
     let mut identity_list = Vec::new();
+    let mut key = String::new();
 
-    for oid in oids {
-        let raw_oid = oid.to_bytes();
-        let git2_oid = match git2::Oid::from_bytes(&raw_oid) {
-            Ok(o) => o,
-            Err(_) => continue,
-        };
-        let commit = match repo.find_commit(git2_oid) {
+    for (i, oid) in oids.iter().enumerate() {
+        let commit = match git2::Oid::from_bytes(&oid.to_bytes()).and_then(|id| repo.find_commit(id)) {
             Ok(c) => c,
-            Err(_) => continue,
+            Err(e) => return fail(&format!("failed to read revision header at index {i}: {e}")),
         };
 
         let author = commit.author();
@@ -128,78 +146,60 @@ pub unsafe extern "C" fn bt_get_revision_headers(
         let author_email = author.email().unwrap_or("");
         let author_time = author.when().seconds();
 
-        let id_key = (author_name.to_string(), author_email.to_string());
-        let author_index = *identity_map.entry(id_key.clone()).or_insert_with(|| {
-            let idx = identity_list.len() as i64;
-            identity_list.push(id_key);
-            idx
-        });
+        // Git signatures contain no embedded NUL. Reuse the lookup key for
+        // repeated authors rather than allocating four strings for each row.
+        key.clear();
+        key.push_str(author_name);
+        key.push('\0');
+        key.push_str(author_email);
+        let author_index = match identity_map.get(&key) {
+            Some(&index) => index,
+            None => {
+                let index = identity_list.len() as i64;
+                identity_map.insert(key.clone(), index);
+                identity_list.push((author_name.to_owned(), author_email.to_owned()));
+                index
+            }
+        };
 
         let subject = commit.summary().ok().flatten().unwrap_or("");
         let subject_ptr = unsafe { heap_alloc_c_string(subject) };
 
+        if subject_ptr.is_null() {
+            return fail("insufficient memory");
+        }
         let body = commit.body().ok().flatten().unwrap_or("");
         let has_body = if body.trim().is_empty() { 0u8 } else { 1u8 };
 
-        revisions.push(BtRevisionHeader {
-            author_index,
-            author_time,
-            subject: subject_ptr,
-            has_body,
-        });
-    }
-
-    if revisions.is_empty() {
-        return 0;
-    }
-
-    let revisions_alloc_bytes = revisions.len() * std::mem::size_of::<BtRevisionHeader>();
-    let revisions_ptr = unsafe { heap_alloc(revisions_alloc_bytes) } as *mut BtRevisionHeader;
-    if revisions_ptr.is_null() {
-        for r in &revisions {
-            unsafe { heap_free(r.subject as _) };
+        unsafe {
+            rows.add(i).write(BtRevisionHeader {
+                author_index,
+                author_time,
+                subject: subject_ptr,
+                has_body,
+            });
+            (*out_result).revisions_len += 1;
         }
-        set_last_error_str("insufficient memory");
-        return 1;
     }
 
-    let mut identities_list = Vec::new();
-    for (name, email) in identity_list {
-        let name_ptr = unsafe { heap_alloc_c_string(&name) };
-        let email_ptr = unsafe { heap_alloc_c_string(&email) };
-        identities_list.push(BtIdentity {
-            name: name_ptr,
-            email: email_ptr,
-        });
+    let identities = unsafe { heap_alloc(identity_list.len() * size_of::<BtIdentity>()) } as *mut BtIdentity;
+    if identities.is_null() {
+        return fail("insufficient memory");
     }
-
-    let identities_alloc_bytes = identities_list.len() * std::mem::size_of::<BtIdentity>();
-    let identities_ptr = unsafe { heap_alloc(identities_alloc_bytes) } as *mut BtIdentity;
-    if identities_ptr.is_null() {
-        for r in &revisions {
-            unsafe { heap_free(r.subject as _) };
-        }
-        unsafe { heap_free(revisions_ptr as _) };
-        for id in identities_list {
-            unsafe {
-                heap_free(id.name as _);
-                heap_free(id.email as _);
+    unsafe {
+        (*out_result).identities = identities;
+        (*out_result).identities_cap = identity_list.len() as i64;
+    }
+    for (i, (name, email)) in identity_list.into_iter().enumerate() {
+        unsafe {
+            let name = heap_alloc_c_string(&name);
+            let email = heap_alloc_c_string(&email);
+            identities.add(i).write(BtIdentity { name, email });
+            (*out_result).identities_len += 1;
+            if name.is_null() || email.is_null() {
+                return fail("insufficient memory");
             }
         }
-        set_last_error_str("insufficient memory");
-        return 1;
-    }
-
-    unsafe {
-        core::ptr::copy_nonoverlapping(revisions.as_ptr(), revisions_ptr, revisions.len());
-        core::ptr::copy_nonoverlapping(identities_list.as_ptr(), identities_ptr, identities_list.len());
-
-        (*out_result).revisions = revisions_ptr;
-        (*out_result).revisions_len = revisions.len() as i64;
-        (*out_result).revisions_cap = revisions.len() as i64;
-        (*out_result).identities = identities_ptr;
-        (*out_result).identities_len = identities_list.len() as i64;
-        (*out_result).identities_cap = identities_list.len() as i64;
     }
 
     0

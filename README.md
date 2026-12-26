@@ -159,6 +159,15 @@ cargo test --release --target aarch64-unknown-linux-gnu
 cargo test --release --target aarch64-apple-darwin
 ```
 
+## 提交图的分页与验证
+
+- `bt_get_commits` 先按传入顺序去重。常规刷新把 HEAD 同时列为起点和必需提交时，返回满足要求的整页。若指定的提交不在起点列表中，则将其追加为起点并完整读取，避免下一次普通分页丢失新增的历史。
+- 线性历史可以从前一页末尾的父提交继续。遇到合并或多个起点时，交给 libgit2 保持子提交在父提交之前。日期模式在拓扑约束下采用提交时间。仅当存在下一条记录时，`has_more` 才为真。
+- 每个缓存句柄只保留最近一次符合条件的分页结果。提交、索引和查询 OID 缓冲合计超过 16 MiB 或者仓库为浅克隆时，不缓存这次结果。返回的数组仍由调用方通过 `bt_release_commit_storage` 释放。
+- `bt_get_revision_headers` 按输入顺序返回等长的标题数组。批量请求中有对象无法读取时，整批返回错误并释放中间结果，以便调用方重试，避免标题和提交错位。
+
+运行 `cargo test --locked` 和 `cargo test --release --locked` 验证。性能对照可执行 `python3 scripts/benchmark_commits.py old.so target/release/libbiturbo.so`，也可以只传一个动态库。脚本用临时的 50,000 条线性提交历史，每页 10,000 条，交替调用库并校验返回行数、首条提交和下一页标记。每项预热一次，再取五次中位数。new 使用新建的缓存句柄，repeat 用同一句柄重复查询。测量仅涵盖原生调用，不包括界面绘制。
+
 ## 用法
 
 ### 导出符号
