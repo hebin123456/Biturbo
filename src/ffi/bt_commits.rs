@@ -291,6 +291,16 @@ impl Page {
     }
 }
 
+// Git --date-order compares committer timestamps among commits that have
+// no unvisited children. TIME alone can show a parent before a child.
+fn commit_sort(date_order: bool) -> git2::Sort {
+    let mut sort = git2::Sort::TOPOLOGICAL;
+    if date_order {
+        sort |= git2::Sort::TIME;
+    }
+    sort
+}
+
 fn read_page(
     repo: &git2::Repository,
     key: &PageKey,
@@ -340,11 +350,7 @@ fn read_page(
     }
 
     let mut walk = repo.revwalk().map_err(walk_error)?;
-    let mut sort = git2::Sort::TOPOLOGICAL;
-    if key.date_order {
-        sort |= git2::Sort::TIME;
-    }
-    walk.set_sorting(sort).map_err(walk_error)?;
+    walk.set_sorting(commit_sort(key.date_order)).map_err(walk_error)?;
     for tip in tips {
         check_cancellation(token)?;
         let oid = git2::Oid::from_bytes(&tip.to_bytes()).map_err(walk_error)?;
@@ -415,7 +421,7 @@ fn load_page(
 /// - `git_dir_path`：仓库的 `.git` 目录路径（NUL 终止 UTF-8）。
 /// - `tips_ptr` / `tips_len`：起点 tip OID 数组；可为空，此时若提供 `required_oids`
 ///   则以其为 tips。
-/// - `date_order`：非零时在拓扑约束下按提交时间排序；为零时按拓扑序。
+/// - `date_order`：非零时按提交者时间排序，父提交始终在子提交之后（同 git --date-order）；为零时按拓扑序。
 /// - `page_size` / `skip_pages` / `min_pages`：分页参数，
 ///   `max_count = page_size * max(1, min_pages)`，`skip_count = page_size * skip_pages`。
 /// - `required_oids_ptr` / `required_oids_len`：必须包含的 OID。按整页扩展到目标，额外起点则完整读取。
@@ -573,9 +579,9 @@ pub unsafe extern "C" fn bt_get_commits(
     BT_OK
 }
 
-/// 读取以 `oid` 为 tip 的子图（按时间序遍历）。
+/// 读取以 `oid` 为 tip 的子图（按拓扑约束下的提交者时间遍历）。
 ///
-/// 与 [`bt_get_commits`] 不同：本函数总是按时间序遍历、不分页，
+/// 与 [`bt_get_commits`] 不同：本函数总是按拓扑约束下的提交者时间遍历、不分页，
 /// 适合一次性获取某个 tip 的完整历史片段。
 ///
 /// # 参数
@@ -601,10 +607,10 @@ pub unsafe extern "C" fn bt_get_commit_subgraph(
         return BT_ERR;
     }
     let tip = unsafe { *oid };
-    get_commit_subgraph_date_order(git_dir_path, &[tip], None, cache, out_result)
+    get_commit_subgraph_date_order(git_dir_path, tip, None, cache, out_result)
 }
 
-/// 读取 `src..dst` 区间内的提交子图（按时间序遍历）。
+/// 读取 `src..dst` 区间内的提交子图（按拓扑约束下的提交者时间遍历）。
 ///
 /// 等价于“从 `dst` 开始遍历，直到遇到 `src` 为止”。
 /// 通常用于显示两段历史之间的差异提交列表。
@@ -635,12 +641,54 @@ pub unsafe extern "C" fn bt_get_commit_subgraph_2(
     }
     let src_oid = unsafe { *src };
     let dst_oid = unsafe { *dst };
-    get_commit_subgraph_date_order(git_dir_path, &[dst_oid], Some(src_oid), cache, out_result)
+    get_commit_subgraph_date_order(git_dir_path, dst_oid, Some(src_oid), cache, out_result)
+}
+
+fn read_subgraph(
+    repo: &git2::Repository,
+    tip: BtOid,
+    stop_after: Option<BtOid>,
+) -> Result<Page, c_int> {
+    let mut page = Page::default();
+    let mut next = git2::Oid::from_bytes(&tip.to_bytes()).map_err(walk_error)?;
+    // A topological revwalk prepares all reachable commits up front. Keep
+    // short linear ranges cheap and respect shallow boundaries via revwalk.
+    if stop_after.is_some() && !repo.is_shallow() {
+        loop {
+            let commit = repo.find_commit(next).map_err(walk_error)?;
+            match commit.parent_count() {
+                0 => return Ok(page), // The subgraph ABI returns edges only.
+                1 => {
+                    page.append(&commit)?;
+                    if stop_after == Some(git_oid_to_btoid(next)) {
+                        return Ok(page);
+                    }
+                    next = commit.parent_id(0).map_err(walk_error)?;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    let mut walk = repo.revwalk().map_err(walk_error)?;
+    walk.set_sorting(commit_sort(true)).map_err(walk_error)?;
+    walk.push(next).map_err(walk_error)?;
+    for oid in walk {
+        let oid = oid.map_err(walk_error)?;
+        let commit = repo.find_commit(oid).map_err(walk_error)?;
+        if commit.parent_count() != 0 {
+            page.append(&commit)?;
+        }
+        if stop_after == Some(git_oid_to_btoid(oid)) {
+            break;
+        }
+    }
+    Ok(page)
 }
 
 fn get_commit_subgraph_date_order(
     git_dir_path: *const c_char,
-    tips: &[BtOid],
+    tip: BtOid,
     stop_after: Option<BtOid>,
     _cache_handle: *mut *mut c_void,
     out_result: *mut BtCommitStorage,
@@ -670,39 +718,10 @@ fn get_commit_subgraph_date_order(
             return BT_ERR;
         }
     };
-    let mut walk = match repo.revwalk() {
-        Ok(walk) => walk,
-        Err(e) => {
-            set_last_error_str(&format!("failed to create revwalk: {e}"));
-            return BT_ERR;
-        }
+    let Page { flat, indexes, .. } = match read_subgraph(&repo, tip, stop_after) {
+        Ok(page) => page,
+        Err(code) => return code,
     };
-    let _ = walk.set_sorting(git2::Sort::TIME);
-    for tip in tips {
-        if let Ok(git_oid) = git2::Oid::from_bytes(&tip.to_bytes()) {
-            let _ = walk.push(git_oid);
-        }
-    }
-
-    let mut flat = Vec::new();
-    let mut indexes = Vec::new();
-    for oid_result in walk {
-        let Ok(oid) = oid_result else {
-            continue;
-        };
-        let Ok(commit) = repo.find_commit(oid) else {
-            continue;
-        };
-        let btoid = git_oid_to_btoid(oid);
-        if commit.parent_count() != 0 {
-            indexes.push(flat.len() as u32);
-            flat.push(btoid);
-            flat.extend(commit.parent_ids().map(git_oid_to_btoid));
-        }
-        if stop_after == Some(btoid) {
-            break;
-        }
-    }
 
     let (oids_ptr, oids_cap) = unsafe {
         alloc_and_copy_slice_with_cap(&flat, next_legacy_capacity(flat.len()))

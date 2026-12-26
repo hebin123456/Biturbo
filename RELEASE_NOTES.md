@@ -1,5 +1,13 @@
 # Release Notes
 
+## v1.1.8
+
+### 日期排序和提交子图
+
+- 修复合并历史中提交时间倒置导致子图乱序、区间查询提前停止而漏掉提交的问题。子图和主提交列表统一按拓扑约束下的提交者时间排序。短线性区间读到停止点就返回。
+- 为 [#1](https://github.com/hebin123456/Biturbo/issues/1) 增加排序回归测试，涵盖单起点、多起点、重复起点、必需 HEAD、分页和共享缓存切换，并与真实 `git log --date-order` 对照。感谢 [@cyone123](https://github.com/cyone123) 在 [#2](https://github.com/hebin123456/Biturbo/pull/2) 中提供测试场景。
+- 保留 v1.1.7 的分页行为。HEAD 同时作为起点和必需提交时，按整页读到 HEAD。C 接口和内存释放约定不变。
+
 ## v1.1.7
 
 ### 提交图加载
