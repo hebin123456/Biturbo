@@ -2,7 +2,7 @@
 //!
 //! 提供从 Git 仓库读取提交历史的 C ABI：
 //! - [`bt_new_commit_graph_cache`] / [`bt_release_commit_graph_cache`]：
-//!   提交边（父提交、作者时间）缓存的创建与释放；
+//!   分页结果缓存的创建与释放；
 //! - [`bt_get_commits`]：按页读取 tip 之下的提交图扁平化表示；
 //! - [`bt_get_commit_subgraph`] / [`bt_get_commit_subgraph_2`]：按时间序
 //!   读取某个 tip（或一段区间）的子图；
@@ -18,11 +18,11 @@ use crate::ffi::error::set_last_error_str;
 use crate::ffi::types::BtOid;
 use crate::ffi::winheap::{heap_alloc, heap_free};
 use core::ffi::c_void;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const BT_OK: c_int = 0;
 const BT_ERR: c_int = 1;
@@ -98,13 +98,30 @@ pub struct BtSearchCommitsResult {
     pub matches_cap: i64,
 }
 
-struct CommitEdges {
-    parents: Vec<BtOid>,
-    author_time: i64,
+// Keep only the most recent bounded page per handle. Its output buffers are
+// immutable. The process-heap copies returned across the ABI belong to callers.
+#[derive(PartialEq)]
+struct PageKey {
+    directory: String,
+    tips: Vec<BtOid>,
+    required: Vec<BtOid>,
+    page_size: usize,
+    date_order: bool,
+    skip: usize,
+    limit: usize,
+}
+
+#[derive(Default)]
+struct Page {
+    flat: Vec<BtOid>,
+    indexes: Vec<u32>,
+    more: bool,
+    // Only linear history can be resumed without the rest of the traversal frontier.
+    next_linear: Option<BtOid>,
 }
 
 struct Cache {
-    commit_edges_cache: Mutex<HashMap<BtOid, CommitEdges>>,
+    page: Mutex<Option<(PageKey, Arc<Page>)>>,
 }
 
 fn cstr_to_utf8<'a>(p: *const c_char, field: &'static str) -> Result<&'a str, c_int> {
@@ -132,7 +149,9 @@ unsafe fn alloc_and_copy_slice_with_cap<T: Copy>(values: &[T], cap: usize) -> (*
         return (core::ptr::null_mut(), 0);
     }
     let cap = cap.max(values.len());
-    let bytes = cap * std::mem::size_of::<T>();
+    let Some(bytes) = cap.checked_mul(std::mem::size_of::<T>()) else {
+        return (core::ptr::null_mut(), 0);
+    };
     let p = unsafe { heap_alloc(bytes) } as *mut T;
     if p.is_null() {
         return (core::ptr::null_mut(), 0);
@@ -151,7 +170,7 @@ fn next_legacy_capacity(len: usize) -> usize {
     if len == 0 {
         0
     } else {
-        len.next_power_of_two()
+        len.checked_next_power_of_two().unwrap_or(len)
     }
 }
 
@@ -171,7 +190,7 @@ fn btoid_to_hex(oid: &BtOid) -> String {
 /// 创建一个提交图缓存句柄。
 ///
 /// `identifier` 通常为 `.git` 目录路径，用于跨多次 `bt_get_commits` 调用
-/// 复用“提交 OID → 父提交列表 + 作者时间”映射，避免对同一提交重复解析。
+/// 复用最近一页，避免反复遍历同一提交图。浅克隆不复用分页结果。
 ///
 /// # 参数
 /// - `identifier`：NUL 终止的 UTF-8 字符串；为 `null` 或非法时仍会创建缓存，
@@ -189,7 +208,7 @@ pub unsafe extern "C" fn bt_new_commit_graph_cache(identifier: *const c_char) ->
         Err(_) => String::new(),
     };
     let boxed = Box::new(Cache {
-        commit_edges_cache: Mutex::new(HashMap::new()),
+        page: Mutex::new(None),
     });
     Box::into_raw(boxed) as *mut c_void
 }
@@ -239,192 +258,155 @@ pub unsafe extern "C" fn bt_release_commit_storage(r: *mut BtCommitStorage) {
     }
 }
 
-fn get_commit_edges(
-    repo: &git2::Repository,
-    oid: BtOid,
-    cache: &Mutex<HashMap<BtOid, CommitEdges>>,
-) -> Option<CommitEdges> {
-    {
-        let lock = cache.lock().unwrap();
-        if let Some(edges) = lock.get(&oid) {
-            return Some(CommitEdges {
-                parents: edges.parents.clone(),
-                author_time: edges.author_time,
-            });
-        }
+fn check_cancellation(token: *mut *mut u8) -> Result<(), c_int> {
+    if is_canceled(token) {
+        set_last_error_str("Canceled");
+        return Err(BT_ERR_CANCELED);
     }
-
-    let raw_oid = oid.to_bytes();
-    let git2_oid = git2::Oid::from_bytes(&raw_oid).ok()?;
-    let commit = repo.find_commit(git2_oid).ok()?;
-
-    let mut parents = Vec::new();
-    for i in 0..commit.parent_count() {
-        if let Ok(pid) = commit.parent_id(i) {
-            let p_bytes = pid.as_bytes();
-            parents.push(BtOid::from_bytes([
-                p_bytes[0], p_bytes[1], p_bytes[2], p_bytes[3], p_bytes[4], p_bytes[5], p_bytes[6], p_bytes[7],
-                p_bytes[8], p_bytes[9], p_bytes[10], p_bytes[11], p_bytes[12], p_bytes[13], p_bytes[14], p_bytes[15],
-                p_bytes[16], p_bytes[17], p_bytes[18], p_bytes[19]
-            ]));
-        }
-    }
-
-    let author_time = commit.author().when().seconds();
-    let edges = CommitEdges { parents, author_time };
-    
-    let mut lock = cache.lock().unwrap();
-    lock.insert(oid, CommitEdges {
-        parents: edges.parents.clone(),
-        author_time: edges.author_time,
-    });
-    Some(edges)
+    Ok(())
 }
 
-struct CommitRecord {
-    oid: BtOid,
-    parents: Vec<BtOid>,
+fn walk_error(err: git2::Error) -> c_int {
+    set_last_error_str(&format!("commit walk failed: {err}"));
+    BT_ERR
 }
 
-fn build_commit_storage_native(
+impl Page {
+    fn append(&mut self, commit: &git2::Commit<'_>) -> Result<(), c_int> {
+        let index = u32::try_from(self.flat.len()).map_err(|_| {
+            set_last_error_str("commit storage exceeds index range");
+            BT_ERR
+        })?;
+        self.indexes.push(index);
+        self.flat.push(git_oid_to_btoid(commit.id()));
+        self.flat.extend(commit.parent_ids().map(git_oid_to_btoid));
+        Ok(())
+    }
+
+    fn cacheable(&self, key: &PageKey) -> bool {
+        // Bound retained allocations even if the client requests thousands of pages.
+        let bytes = (self.flat.capacity() + key.tips.capacity() + key.required.capacity()) * size_of::<BtOid>()
+            + self.indexes.capacity() * size_of::<u32>();
+        bytes <= 16 * 1024 * 1024
+    }
+}
+
+fn read_page(
     repo: &git2::Repository,
-    tips: &[BtOid],
-    date_order: bool,
-    skip_count: i64,
-    max_count: i64,
-    cache: &Mutex<HashMap<BtOid, CommitEdges>>,
-    cancellation_token_ptr: *mut *mut u8,
-    flat: &mut Vec<BtOid>,
-    indexes: &mut Vec<u32>,
-    hit_limit: &mut bool,
-) -> bool {
-    let mut stack = tips.to_vec();
-    let mut seen = HashSet::new();
-    let mut records = Vec::new();
-    *hit_limit = false;
+    key: &PageKey,
+    resume: Option<BtOid>,
+    token: *mut *mut u8,
+) -> Result<Page, c_int> {
+    let mut page = Page::default();
+    let mut remaining: HashSet<_> = key.required.iter().copied().collect();
+    let full = |count: usize, remaining: &HashSet<BtOid>| {
+        count >= key.limit && remaining.is_empty() && count.is_multiple_of(key.page_size)
+    };
+    let mut skip = if resume.is_some() { 0 } else { key.skip };
+    let mut tips = key.tips.as_slice();
+    let merge_tip;
 
-    while let Some(oid) = stack.pop() {
-        if is_canceled(cancellation_token_ptr) {
-            set_last_error_str("Canceled");
-            return false;
-        }
-        if seen.contains(&oid) {
-            continue;
-        }
-        let Some(edges) = get_commit_edges(repo, oid, cache) else {
-            continue;
-        };
-        seen.insert(oid);
-        records.push(CommitRecord {
-            oid,
-            parents: edges.parents.clone(),
-        });
-
-        // PUSH PARENTS IN REVERSE ORDER TO MATCH STACK LIFO (visiting first parent first!)
-        for &parent in edges.parents.iter().rev() {
-            if !seen.contains(&parent) {
-                stack.push(parent);
+    // A linear prefix has a single valid order. Skip without retaining records,
+    // stop at the page boundary, and preserve the next parent for sequential reads.
+    if tips.len() == 1 && !repo.is_shallow() {
+        let mut next = resume.unwrap_or(tips[0]);
+        loop {
+            check_cancellation(token)?;
+            let oid = git2::Oid::from_bytes(&next.to_bytes()).map_err(walk_error)?;
+            let commit = repo.find_commit(oid).map_err(walk_error)?;
+            if full(page.indexes.len(), &remaining) {
+                page.more = true;
+                page.next_linear = Some(next);
+                return Ok(page);
             }
+            if commit.parent_count() > 1 {
+                // DFS can emit the shared ancestor before its other child.
+                // Let libgit2 order the whole remaining DAG from this merge.
+                merge_tip = [next];
+                tips = &merge_tip;
+                break;
+            }
+            remaining.remove(&next);
+            if skip != 0 {
+                skip -= 1;
+            } else {
+                page.append(&commit)?;
+            }
+            if commit.parent_count() == 0 {
+                return Ok(page);
+            }
+            next = git_oid_to_btoid(commit.parent_id(0).map_err(walk_error)?);
         }
+    }
 
-        if !date_order && skip_count == 0 && max_count > 0 && (records.len() as i64) >= max_count {
-            *hit_limit = true;
+    let mut walk = repo.revwalk().map_err(walk_error)?;
+    let mut sort = git2::Sort::TOPOLOGICAL;
+    if key.date_order {
+        sort |= git2::Sort::TIME;
+    }
+    walk.set_sorting(sort).map_err(walk_error)?;
+    for tip in tips {
+        check_cancellation(token)?;
+        let oid = git2::Oid::from_bytes(&tip.to_bytes()).map_err(walk_error)?;
+        if let Err(error) = walk.push(oid) {
+            // Lightweight tags may point at a blob/tree and reflogs may refer to
+            // pruned commits. They must not suppress all other branch histories.
+            if repo.find_commit(oid).is_ok() {
+                return Err(walk_error(error));
+            }
+            remaining.remove(tip);
+        }
+    }
+    for oid in walk {
+        check_cancellation(token)?;
+        let oid = oid.map_err(walk_error)?;
+        if full(page.indexes.len(), &remaining) {
+            page.more = true;
             break;
         }
-    }
-
-    let start = std::cmp::max(0, skip_count) as usize;
-    let mut end = records.len();
-    if max_count > 0 && start < end {
-        end = std::cmp::min(end, start + max_count as usize);
-    }
-    *hit_limit = end < records.len() || (max_count > 0 && end >= start && (end - start) >= max_count as usize);
-
-    for i in start..end {
-        indexes.push(flat.len() as u32);
-        flat.push(records[i].oid);
-        for &parent in &records[i].parents {
-            flat.push(parent);
+        if !remaining.is_empty() {
+            remaining.remove(&git_oid_to_btoid(oid));
         }
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        page.append(&repo.find_commit(oid).map_err(walk_error)?)?;
     }
-    true
+    Ok(page)
 }
 
-fn build_commit_storage_priority_native(
+fn load_page(
     repo: &git2::Repository,
-    tips: &[BtOid],
-    skip_count: i64,
-    max_count: i64,
-    cache: &Mutex<HashMap<BtOid, CommitEdges>>,
-    cancellation_token_ptr: *mut *mut u8,
-    flat: &mut Vec<BtOid>,
-    indexes: &mut Vec<u32>,
-    hit_limit: &mut bool,
-) -> bool {
-    *hit_limit = false;
-    let mut walk = match repo.revwalk() {
-        Ok(walk) => walk,
-        Err(e) => {
-            set_last_error_str(&format!("failed to create revwalk: {e}"));
-            return false;
-        }
-    };
-    let _ = walk.set_sorting(git2::Sort::TOPOLOGICAL);
-    for &tip in tips {
-        let raw_oid = tip.to_bytes();
-        if let Ok(git_oid) = git2::Oid::from_bytes(&raw_oid) {
-            let _ = walk.push(git_oid);
-        }
-    }
-
-    let mut emitted_count = 0usize;
-    let start = std::cmp::max(0, skip_count) as usize;
-    let end_limit = if max_count > 0 {
-        start + max_count as usize
-    } else {
-        usize::MAX
-    };
-
-    for oid_result in walk {
-        if is_canceled(cancellation_token_ptr) {
-            set_last_error_str("Canceled");
-            return false;
-        }
-        if emitted_count >= end_limit {
-            *hit_limit = true;
-            break;
-        }
-        let oid = match oid_result {
-            Ok(oid) => oid,
-            Err(_) => continue,
-        };
-        let commit = match repo.find_commit(oid) {
-            Ok(commit) => commit,
-            Err(_) => continue,
-        };
-        if emitted_count >= start {
-            let btoid = git_oid_to_btoid(oid);
-            indexes.push(flat.len() as u32);
-            flat.push(btoid);
-            let mut parents = Vec::with_capacity(commit.parent_count());
-            for i in 0..commit.parent_count() {
-                if let Ok(parent_id) = commit.parent_id(i) {
-                    let parent = git_oid_to_btoid(parent_id);
-                    flat.push(parent);
-                    parents.push(parent);
-                }
+    key: PageKey,
+    cache: Option<&Cache>,
+    token: *mut *mut u8,
+) -> Result<Arc<Page>, c_int> {
+    let mut resume = None;
+    if let Some(cache) = cache {
+        let lock = cache.page.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((previous, page)) = lock.as_ref() {
+            if previous == &key {
+                return Ok(Arc::clone(page));
             }
-            if let Ok(mut lock) = cache.lock() {
-                lock.entry(btoid).or_insert_with(|| CommitEdges {
-                    parents,
-                    author_time: commit.author().when().seconds(),
-                });
+            if key.required.is_empty() && previous.skip.checked_add(page.indexes.len()) == Some(key.skip)
+                && previous.directory == key.directory
+                && previous.date_order == key.date_order
+                && previous.tips == key.tips
+            {
+                resume = page.next_linear;
             }
         }
-        emitted_count += 1;
     }
-
-    true
+    // Never hold the lock during Git I/O, cancellation checks or the FFI copy.
+    let page = Arc::new(read_page(repo, &key, resume, token)?);
+    check_cancellation(token)?;
+    if let Some(cache) = cache {
+        if page.cacheable(&key) {
+            *cache.page.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, Arc::clone(&page)));
+        }
+    }
+    Ok(page)
 }
 
 /// 按页读取 tip 之下的提交图扁平化表示。
@@ -433,10 +415,10 @@ fn build_commit_storage_priority_native(
 /// - `git_dir_path`：仓库的 `.git` 目录路径（NUL 终止 UTF-8）。
 /// - `tips_ptr` / `tips_len`：起点 tip OID 数组；可为空，此时若提供 `required_oids`
 ///   则以其为 tips。
-/// - `date_order`：非零时按作者时间排序；为零时按拓扑序。
+/// - `date_order`：非零时在拓扑约束下按提交时间排序；为零时按拓扑序。
 /// - `page_size` / `skip_pages` / `min_pages`：分页参数，
 ///   `max_count = page_size * max(1, min_pages)`，`skip_count = page_size * skip_pages`。
-/// - `required_oids_ptr` / `required_oids_len`：必须包含的 OID（启用时忽略分页上限）。
+/// - `required_oids_ptr` / `required_oids_len`：必须包含的 OID。按整页扩展到目标，额外起点则完整读取。
 /// - `cache_handle`：由 [`bt_new_commit_graph_cache`] 创建的缓存句柄指针；可为 `null`。
 /// - `cancellation_token_ptr`：取消令牌；非 `null` 且被取消时立即返回 `BT_ERR_CANCELED`。
 /// - `out_result`：输出 [`BtCommitStorage`]，调用前可未初始化，本函数会先清零。
@@ -514,82 +496,62 @@ pub unsafe extern "C" fn bt_get_commits(
     };
 
     let has_required = !required.is_empty();
-    let combined_tips = if tips.is_empty() {
-        required.to_vec()
-    } else {
-        tips.to_vec()
-    };
-
-    let mut max_count = page_size.saturating_mul(std::cmp::max(1, min_pages));
-    if has_required {
-        max_count = 0;
-    } else if max_count <= 0 {
-        max_count = 10000;
-    }
+    // HEAD and multiple local/remote names frequently refer to the same commit.
+    // Preserve the first occurrence for deterministic sibling order.
+    let mut seen = HashSet::new();
+    let mut combined_tips: Vec<_> = tips.iter().copied().filter(|oid| seen.insert(*oid)).collect();
+    let normal_tips = combined_tips.len();
+    combined_tips.extend(required.iter().copied().filter(|oid| seen.insert(*oid)));
+    // ForkPlus includes HEAD on every initial refresh. Read only whole pages
+    // through that commit. Extra roots cannot be resumed by an ordinary call
+    // without those roots, so preserve the full-walk behavior for this case.
+    let extra_roots = combined_tips.len() != normal_tips;
+    let max_count = page_size.saturating_mul(min_pages.max(1));
+    let max_count = if max_count <= 0 { 10_000 } else { max_count };
     let skip_count = if page_size > 0 && skip_pages > 0 {
         page_size.saturating_mul(skip_pages)
     } else {
         0
     };
 
-    // Grab or fall back to a local temporary cache
-    let local_cache = Mutex::new(HashMap::new());
-    let cache = if !cache_handle.is_null() && !unsafe { *cache_handle }.is_null() {
-        unsafe { &(*(*cache_handle as *const Cache)).commit_edges_cache }
+    let cache = if cache_handle.is_null() || repo.is_shallow() || extra_roots {
+        None
     } else {
-        &local_cache
+        unsafe { (*cache_handle as *const Cache).as_ref() }
     };
-
-    let mut flat = Vec::new();
-    let mut indexes = Vec::new();
-    let mut hit_limit = false;
-
-    let success = if combined_tips.len() <= 1 && !has_required {
-        build_commit_storage_native(
-            &repo,
-            &combined_tips,
-            date_order != 0,
-            skip_count,
-            max_count,
-            cache,
-            cancellation_token_ptr,
-            &mut flat,
-            &mut indexes,
-            &mut hit_limit,
-        )
-    } else {
-        build_commit_storage_priority_native(
-            &repo,
-            &combined_tips,
-            skip_count,
-            max_count,
-            cache,
-            cancellation_token_ptr,
-            &mut flat,
-            &mut indexes,
-            &mut hit_limit,
-        )
+    let multiple = combined_tips.len() > 1;
+    let key = PageKey {
+        directory: git_dir_str.to_owned(),
+        tips: combined_tips,
+        required: required.to_vec(),
+        page_size: usize::try_from(page_size).unwrap_or(1).max(1),
+        date_order: date_order != 0,
+        skip: usize::try_from(skip_count).unwrap_or(usize::MAX),
+        limit: if extra_roots { usize::MAX } else { usize::try_from(max_count).unwrap_or(usize::MAX) },
     };
-
-    if !success {
-        return BT_ERR;
-    }
+    let page = match load_page(&repo, key, cache, cancellation_token_ptr) {
+        Ok(page) => page,
+        Err(code) => return code,
+    };
+    let flat = &page.flat;
+    let indexes = &page.indexes;
+    let hit_limit = page.more;
 
     let (oids_cap_target, indexes_cap_target) = if has_required {
         (next_legacy_capacity(flat.len()), next_legacy_capacity(indexes.len()))
-    } else if combined_tips.len() > 1 {
-        let page_cap = usize::try_from(max_count).unwrap_or(0);
+    } else if multiple {
+        let page_cap = usize::try_from(max_count).unwrap_or(0).min(100_000);
         (page_cap.max(flat.len()), page_cap.max(indexes.len()))
     } else {
         (flat.len(), indexes.len())
     };
 
-    let (oids_ptr, oids_cap) = unsafe { alloc_and_copy_slice_with_cap(&flat, oids_cap_target) };
+    let (oids_ptr, oids_cap) = unsafe { alloc_and_copy_slice_with_cap(flat, oids_cap_target) };
     if !flat.is_empty() && oids_ptr.is_null() {
         set_last_error_str("insufficient memory");
         return BT_ERR;
     }
-    let (indexes_ptr, indexes_cap) = unsafe { alloc_and_copy_slice_with_cap(&indexes, indexes_cap_target) };
+    let (indexes_ptr, indexes_cap) = unsafe { alloc_and_copy_slice_with_cap(indexes, indexes_cap_target) };
     if !indexes.is_empty() && indexes_ptr.is_null() {
         if !oids_ptr.is_null() {
             unsafe { heap_free(oids_ptr as *mut c_void) };
@@ -680,7 +642,7 @@ fn get_commit_subgraph_date_order(
     git_dir_path: *const c_char,
     tips: &[BtOid],
     stop_after: Option<BtOid>,
-    cache_handle: *mut *mut c_void,
+    _cache_handle: *mut *mut c_void,
     out_result: *mut BtCommitStorage,
 ) -> c_int {
     if out_result.is_null() {
@@ -708,13 +670,6 @@ fn get_commit_subgraph_date_order(
             return BT_ERR;
         }
     };
-    let local_cache = Mutex::new(HashMap::new());
-    let cache = if !cache_handle.is_null() && !unsafe { *cache_handle }.is_null() {
-        unsafe { &(*(*cache_handle as *const Cache)).commit_edges_cache }
-    } else {
-        &local_cache
-    };
-
     let mut walk = match repo.revwalk() {
         Ok(walk) => walk,
         Err(e) => {
@@ -739,22 +694,10 @@ fn get_commit_subgraph_date_order(
             continue;
         };
         let btoid = git_oid_to_btoid(oid);
-        let mut parents = Vec::with_capacity(commit.parent_count());
-        for i in 0..commit.parent_count() {
-            if let Ok(parent_id) = commit.parent_id(i) {
-                parents.push(git_oid_to_btoid(parent_id));
-            }
-        }
-        if let Ok(mut lock) = cache.lock() {
-            lock.entry(btoid).or_insert_with(|| CommitEdges {
-                parents: parents.clone(),
-                author_time: commit.author().when().seconds(),
-            });
-        }
-        if !parents.is_empty() {
+        if commit.parent_count() != 0 {
             indexes.push(flat.len() as u32);
             flat.push(btoid);
-            flat.extend_from_slice(&parents);
+            flat.extend(commit.parent_ids().map(git_oid_to_btoid));
         }
         if stop_after == Some(btoid) {
             break;
@@ -1164,9 +1107,7 @@ mod tests {
 
     #[test]
     fn next_legacy_capacity_usize_max_no_panic() {
-        // usize::MAX 不应 panic（其 next_power_of_two 在内部溢出时返回自身）
-        // 这里只验证不 panic，结果可能为 usize::MAX
-        let _ = next_legacy_capacity(usize::MAX);
+        assert_eq!(next_legacy_capacity(usize::MAX), usize::MAX);
     }
 
     #[test]
@@ -1196,7 +1137,7 @@ mod tests {
 
     #[test]
     fn git_oid_to_btoid_zero_oid() {
-        let zero = git2::Oid::zero();
+        let zero = git2::Oid::ZERO_SHA1;
         let btoid = git_oid_to_btoid(zero);
         assert_eq!(btoid.s0, 0);
         assert_eq!(btoid.s1, 0);

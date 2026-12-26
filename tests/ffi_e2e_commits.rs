@@ -739,3 +739,110 @@ fn release_commit_storage_after_get() {
         bt_release_commit_storage(&mut result);
     }
 }
+
+fn read_page(
+    repo: &common::TestRepo,
+    tips: &[git2::Oid],
+    required: &[git2::Oid],
+    size: i64,
+    skip: i64,
+    date: u8,
+    cache: &mut *mut std::ffi::c_void,
+) -> (Vec<BtOid>, bool) {
+    let tips: Vec<_> = tips.iter().copied().map(git_oid_to_btoid).collect();
+    let required: Vec<_> = required.iter().copied().map(git_oid_to_btoid).collect();
+    let mut storage = zeroed_storage();
+    let rc = unsafe {
+        bt_get_commits(
+            repo.git_dir_cstr().as_ptr(), tips.as_ptr(), tips.len() as i64, date,
+            size, skip, 1, required.as_ptr(), required.len() as i64,
+            cache, ptr::null_mut(), &mut storage,
+        )
+    };
+    assert_eq!(rc, 0);
+    let mut rows = Vec::new();
+    for i in 0..storage.indexes_len as usize {
+        let start = unsafe { *storage.indexes.add(i) } as usize;
+        assert!(start < storage.oids_len as usize);
+        rows.push(unsafe { *storage.oids.add(start) });
+    }
+    let more = storage.has_more != 0;
+    unsafe { bt_release_commit_storage(&mut storage) };
+    (rows, more)
+}
+
+#[test]
+fn exact_page_and_duplicate_tips_have_no_phantom_next_page() {
+    let (repo, first, second, third) = make_linear_repo();
+    let mut cache = unsafe { bt_new_commit_graph_cache(repo.git_dir_cstr().as_ptr()) };
+    for date in [0, 1] {
+        for tips in [vec![third], vec![third, third], vec![third, second]] {
+            for (skip, oid) in [third, second, first].into_iter().enumerate() {
+                for _ in 0..2 {
+                    assert_eq!(
+                        read_page(&repo, &tips, &[], 1, skip as i64, date, &mut cache),
+                        (vec![git_oid_to_btoid(oid)], skip < 2)
+                    );
+                }
+            }
+            assert_eq!(read_page(&repo, &tips, &[], 1, 3, date, &mut cache), (vec![], false));
+        }
+    }
+    unsafe { bt_release_commit_graph_cache(&mut cache) };
+}
+
+#[test]
+fn merge_parents_precede_their_shared_ancestor_across_pages() {
+    let (repo, root, left, _) = make_linear_repo();
+    let root_commit = repo.repo.find_commit(root).unwrap();
+    let left_commit = repo.repo.find_commit(left).unwrap();
+    let tree = root_commit.tree().unwrap();
+    let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+    let right = repo.repo.commit(None, &sig, &sig, "right", &tree, &[&root_commit]).unwrap();
+    let right_commit = repo.repo.find_commit(right).unwrap();
+    let merge = repo.repo.commit(None, &sig, &sig, "merge", &tree, &[&left_commit, &right_commit]).unwrap();
+    let tip = repo.repo.commit(None, &sig, &sig, "tip", &tree, &[&repo.repo.find_commit(merge).unwrap()]).unwrap();
+    let mut cache = unsafe { bt_new_commit_graph_cache(repo.git_dir_cstr().as_ptr()) };
+    for date in [0, 1] {
+        let mut paged = Vec::new();
+        for skip in 0..3 {
+            let (rows, more) = read_page(&repo, &[tip], &[], 2, skip, date, &mut cache);
+            assert_eq!(more, skip < 2);
+            paged.extend(rows);
+        }
+        let (all, _) = read_page(&repo, &[tip], &[], 50, 0, date, &mut cache);
+        assert_eq!(paged, all);
+        assert_eq!(all.len(), 5);
+        assert_eq!(all[4], git_oid_to_btoid(root));
+        assert!(all[2..4].contains(&git_oid_to_btoid(right)));
+        assert!(all[2..4].contains(&git_oid_to_btoid(left)));
+    }
+    unsafe { bt_release_commit_graph_cache(&mut cache) };
+}
+
+#[test]
+fn required_commit_outside_selected_history_is_included() {
+    let (repo, root, second, third) = make_linear_repo();
+    let (rows, more) = read_page(&repo, &[second], &[third], 1, 0, 0, &mut ptr::null_mut());
+    assert!(!more);
+    assert_eq!(rows, [third, second, root].map(git_oid_to_btoid));
+}
+
+#[test]
+fn required_head_still_pages_and_a_new_tip_invalidates_the_cache() {
+    let (repo, first, second, third) = make_linear_repo();
+    let mut cache = unsafe { bt_new_commit_graph_cache(repo.git_dir_cstr().as_ptr()) };
+    for _ in 0..2 {
+        assert_eq!(read_page(&repo, &[third, third], &[third], 2, 0, 0, &mut cache),
+            (vec![git_oid_to_btoid(third), git_oid_to_btoid(second)], true));
+    }
+    assert_eq!(read_page(&repo, &[third], &[], 2, 1, 0, &mut cache),
+        (vec![git_oid_to_btoid(first)], false));
+    assert_eq!(read_page(&repo, &[second], &[], 2, 0, 0, &mut cache),
+        (vec![git_oid_to_btoid(second), git_oid_to_btoid(first)], false));
+    // Stale reflog or a lightweight tag on a blob must not hide valid commits.
+    let blob = repo.repo.blob(b"not a commit").unwrap();
+    assert_eq!(read_page(&repo, &[third, blob], &[third], 2, 0, 0, &mut cache),
+        (vec![git_oid_to_btoid(third), git_oid_to_btoid(second)], true));
+    unsafe { bt_release_commit_graph_cache(&mut cache) };
+}
